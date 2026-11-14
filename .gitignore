@@ -1,0 +1,21 @@
+# Secrets
+.env
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Node
+node_modules/
+frontend/dist/
+
+# Uploaded images
+media/*
+!media/.gitkeep
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
