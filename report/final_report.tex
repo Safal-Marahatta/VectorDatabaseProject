@@ -1,0 +1,257 @@
+\documentclass{ieeeaccess}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{algorithmic}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{url}
+\def\BibTeX{{\rm B\kern-.05em{\sc i\kern-.025em b}\kern-.08em
+    T\kern-.1667em\lower.7ex\hbox{E}\kern-.125emX}}
+\begin{document}
+\history{Date of publication xxxx 00, 0000, date of current version xxxx 00, 0000.}
+\doi{10.1109/ACCESS.2017.DOI}
+
+\title{Feline Finder: A Hybrid Relational and Vector Database System for Reuniting Lost Cats Using CLIP Embeddings and pgvector}
+\author{\uppercase{Safal Marahatta}\authorrefmark{1},
+\uppercase{Ethan Chaffin}\authorrefmark{2}, \uppercase{and Malachi Sally}\authorrefmark{3}}
+\address[1]{Middle Tennessee State University, Murfreesboro, TN 37130 USA (e-mail: sm2ic@mtmail.mtsu.edu)}
+\address[2]{Middle Tennessee State University, Murfreesboro, TN 37130 USA (e-mail: erc4z@mtmail.mtsu.edu)}
+\address[3]{Middle Tennessee State University, Murfreesboro, TN 37130 USA}
+
+\begin{abstract}
+Reuniting lost pets with their owners is a slow, manual process in which shelters sort through a growing backlog of intake photographs and families call shelter after shelter. This paper presents \emph{Feline Finder}, a lost-and-found matching system built on a hybrid relational and vector database management system (V-DBMS) that automates similarity search over cat photographs. Images of found cats are encoded into 512-dimensional feature vectors with an OpenCLIP ViT-B/32 model and stored in PostgreSQL~16 using the \texttt{pgvector} extension, alongside normalized relational data describing each animal, shelter, and intake record. When an owner submits one or more photographs of a lost cat, the query images are embedded on the fly and ranked against the gallery with an approximate nearest-neighbour (ANN) search over a Hierarchical Navigable Small World (HNSW) graph, using cosine similarity. The system combines three ranking strategies (per-photo \emph{max}, per-cat \emph{mean}, and pre-computed \emph{centroid}) with optional relational filters on status, date, and geographic radius through the \texttt{earthdistance} extension. The design pushes every integrity rule, job queueing, and search logic into the database through triggers, partial HNSW indexes, and SQL functions, leaving only a thin FastAPI service and a React front end above it. We discuss the schema, the pitfalls of combining HNSW with post-filters, and the behaviour of the three ranking strategies on a seeded demonstration dataset. The result is a reproducible, container-based reference implementation of a hybrid vector/relational database applied to a socially beneficial use case.
+\end{abstract}
+
+\begin{keywords}
+Approximate nearest neighbour search, CLIP embeddings, cosine similarity, hybrid databases, HNSW index, image retrieval, lost pet recovery, pgvector, PostgreSQL, vector database.
+\end{keywords}
+
+\titlepgskip=-15pt
+
+\maketitle
+
+\section{Introduction}
+\label{sec:introduction}
+\PARstart{M}{achine} learning and neural networks are at the forefront of the computing industry today. While large language models (LLMs) are the most visible use of the technology, image tagging, translation, speech synthesis, and recommender systems are all driven by the same underlying idea: neural networks turn complex, unstructured inputs into dense numerical vectors (called \emph{embeddings}) that capture semantic content. These embeddings are produced in volumes and dimensionalities that traditional relational database systems were never designed to store, index, or search efficiently \cite{vectoroverview}.
+
+Vector databases are purpose-built for this workload. They store data as high-dimensional vectors and provide fast operations over them --- most importantly, nearest-neighbour search, which answers the question ``which stored vectors are most similar to this new one?''. Because embeddings can represent text, images, video, and audio in the same mathematical space, a vector database can be used for retrieval-augmented generation, semantic search, recommendation, anomaly detection, and image similarity, among others. The pure vector approach, however, loses the strengths that relational databases have accumulated over decades: well-defined constraints, transactions, declarative joins, and expressive filters over structured attributes.
+
+A hybrid design keeps both. In such a system, embeddings sit next to the ordinary rows and columns that describe them, and a single SQL query can combine similarity scoring with filters, joins, and aggregations. The \texttt{pgvector} extension turns PostgreSQL into exactly this kind of hybrid store: it adds a \texttt{vector} data type, several distance operators, and multiple index types for ANN search, all within the same transactional engine that already enforces the relational schema \cite{pgvector}.
+
+We applied this hybrid design to a problem with a clear social benefit. Every year, animal shelters take in cats whose owners are still looking for them, and the matching between the two sides is largely a manual browse through intake photographs. We asked whether a vector database could carry most of that matching automatically by comparing the image of a lost cat to the images of cats currently in shelters. Our prototype, \emph{Feline Finder}, lets an owner upload one to five photographs; the system embeds each one with a pretrained CLIP vision encoder \cite{clip}, ranks the shelter gallery by cosine similarity, and returns the most likely matches together with the shelter's contact details.
+
+The remainder of this paper is organised as follows. Section~\ref{sec:overview} describes the project's goals, major components, and schema. Section~\ref{sec:implementation} discusses the implementation --- the embedding pipeline, the job queue, the HNSW index, and the search function. Section~\ref{sec:results} reports results from the demonstration dataset and discusses behaviour we observed during development. Section~\ref{sec:conclusion} concludes.
+
+\section{Project Overview}
+\label{sec:overview}
+
+\subsection{Goals}
+The purpose of Feline Finder is to shorten the time between a cat going missing and its owner finding it in a shelter. The user-facing features are:
+\begin{itemize}
+    \item Shelters can register a found cat, together with intake metadata (sex, estimated age, coat pattern, microchip number, found date, and geographic coordinates) and one or more photographs.
+    \item Owners can upload up to five photographs of a lost cat and receive a ranked list of candidate matches from the shelter gallery. The system never stores the owner's query photographs.
+    \item Each result card shows the matching shelter cat's cover photo, intake name, coat pattern, shelter contact details, and distance from a user-supplied location if one is given.
+    \item Optional filters narrow the search by status, found date, and radius from an owner-supplied latitude and longitude.
+\end{itemize}
+
+There are no user accounts or logins. This is a deliberate choice for a class prototype: the write side is restricted to a small admin-facing script that seeds the database, and the public API is read-only apart from the search endpoint, which never writes the query data.
+
+\subsection{System Design}
+\begin{figure*}[!htbp]
+    \centering
+    \includegraphics[width=0.9\textwidth]{architecture.png}
+    \caption{Architecture of Feline Finder. The front end (React + Vite), the API (FastAPI), the worker (Python + OpenCLIP), and the database (PostgreSQL + pgvector) each run in their own Docker container. A photo is inserted by the API; a database trigger enqueues an embedding job; the worker picks it up, runs CLIP on the image, and writes the vector back to PostgreSQL where it becomes searchable through the HNSW index.}
+    \label{fig:architecture}
+\end{figure*}
+
+Figure~\ref{fig:architecture} shows the major components. The design keeps the application tier thin and pushes as much logic as possible into the database. Every service runs in its own Docker container and is wired together with \texttt{docker compose}.
+
+The major components are:
+\begin{itemize}
+    \item \textbf{PostgreSQL 16 + pgvector.} The database holds all shelter, cat, and photo records as well as the vector embeddings. The \texttt{pgvector} extension provides the \texttt{vector} type, the cosine-distance operator \texttt{<=>}, and the HNSW index type used for ANN search \cite{pgvector}. Three further extensions, \texttt{cube}, \texttt{earthdistance}, and \texttt{citext}, provide geographic radius search and case-insensitive text fields.
+    \item \textbf{OpenCLIP (ViT-B/32).} We use the OpenCLIP implementation of OpenAI's CLIP model \cite{openclip}, \cite{clip} to produce 512-dimensional image embeddings. CLIP was trained with a contrastive objective over image--text pairs, and its image encoder has been shown to generalise well to downstream similarity tasks. We ignore the text tower and keep only image embeddings.
+    \item \textbf{FastAPI backend.} A small Python web service exposes the public API under \texttt{/api}, serves uploaded photographs under \texttt{/media}, and (in production) the built React bundle at the root. The API uses SQLAlchemy~2, psycopg~3, and Pydantic for validation.
+    \item \textbf{Embedding worker.} A separate Python process consumes a job queue stored in PostgreSQL and runs the CLIP model on each queued photograph. Keeping the model out of the request path lets the API stay cheap and lets an operator scale embedding capacity horizontally.
+    \item \textbf{React front end.} A single-page application built with React~18, TypeScript, Vite, TanStack Query, and Tailwind~CSS. Its two main screens are the home page and the ``Find a Cat'' search screen.
+\end{itemize}
+
+The lifecycle of a photograph is: the shelter admin inserts a row into the \texttt{photo} table; a trigger fires and inserts one \texttt{embedding\_job} row per active model; the worker claims the job with \texttt{FOR UPDATE SKIP LOCKED}; it loads the image from the media volume, embeds it, upserts the vector into \texttt{photo\_embedding}, and marks the job \texttt{done}. The vector is immediately visible to the HNSW index and therefore to subsequent searches, within a single transaction.
+
+\subsection{Schema}
+\label{sec:schema}
+The schema is normalised to third normal form and divided into four groups: shelter and cat master data, photographs, embeddings, and the embedding job queue. The main tables are:
+\begin{itemize}
+    \item \texttt{shelter(shelter\_id, name, address, phone, email, lat, lon, \ldots)} with a \texttt{UNIQUE (name, address)} constraint and check constraints keeping latitude and longitude in range.
+    \item \texttt{cat(cat\_id, shelter\_id, intake\_name, sex, pattern, est\_age\_months, microchip\_id, ear\_tipped, description, found\_date, found\_lat, found\_lon, status, \ldots)}. The \texttt{status} column uses an enumerated type (\texttt{in\_shelter}, \texttt{reunited}, \texttt{adopted}, \texttt{transferred}, \texttt{deceased}), and a partial unique index on \texttt{microchip\_id} enforces that a chip number identifies at most one cat when present.
+    \item \texttt{cat\_status\_history(history\_id, cat\_id, old\_status, new\_status, changed\_at)}. A trigger on \texttt{cat} writes to this audit table on every status change, so the history is produced by the database rather than the application.
+    \item \texttt{photo(photo\_id, cat\_id, storage\_url, sha256, mime\_type, width\_px, height\_px, uploaded\_at)} with a \texttt{(cat\_id, sha256)} unique index to prevent duplicate uploads.
+    \item \texttt{embedding\_model(model\_id, name, dims, is\_active, created\_at)}. Embeddings are stored per \emph{model} rather than per cat, so several encoders can coexist for experimentation without schema changes.
+    \item \texttt{photo\_embedding(photo\_id, model\_id, is\_gallery, embedding, \ldots)}. The column \texttt{embedding} is declared as \texttt{vector} (dimensionless), and a \texttt{BEFORE INSERT OR UPDATE} trigger checks that its length matches the model's declared \texttt{dims} and fills in \texttt{is\_gallery} from the parent photo.
+    \item \texttt{embedding\_job(job\_id, photo\_id, model\_id, status, attempts, last\_error, created\_at, locked\_at, finished\_at)}. One row per \textit{(photo, model)} pair is enqueued automatically by an \texttt{AFTER INSERT} trigger on \texttt{photo}.
+\end{itemize}
+
+Figure~\ref{fig:schema} shows the entity-relationship diagram of the six main tables, together with the key cardinalities between them. A shelter owns many cats; a cat has many photos and a status history; a photo has one embedding per active model; and each (photo, model) pair also has one row in the embedding job queue that drives the worker.
+
+\begin{figure*}[!htbp]
+    \centering
+    \includegraphics[width=0.95\textwidth]{schema.png}
+    \caption{Database schema. Primary keys are underlined, foreign keys marked \textsc{fk}, and unique keys marked \textsc{uk}. The vector column on \texttt{photo\_embedding} is dimensionless so that several embedding models can coexist; the HNSW index described in Section~\ref{sec:implementation} supplies the fixed dimension through a cast.}
+    \label{fig:schema}
+\end{figure*}
+
+Two views support the application. \texttt{v\_cat\_card} assembles the cover photo, photo count, and shelter details used on the results page. \texttt{v\_embedding\_progress} aggregates the queue by status for the admin dashboard. In addition, a \texttt{MATERIALIZED VIEW cat\_centroid\_clip\_b32} stores, for every cat, the L2-normalised mean of its gallery embeddings; this view backs the ``centroid'' search strategy and is refreshed by the worker once per day.
+
+\section{Implementation}
+\label{sec:implementation}
+
+\subsection{Embedding Pipeline}
+The worker loads the CLIP ViT-B/32 weights once at start-up (approximately 350\,MB) and then consumes jobs in a loop. In each iteration it atomically claims up to 16 pending jobs, opens the referenced image files from the shared media volume, runs them through CLIP as a single batch, and writes each resulting vector back into \texttt{photo\_embedding} within the same transaction that marks its job \texttt{done}. Failures are recorded on the job row with the exception type and message truncated to 2000 characters; a job that fails three times is marked \texttt{failed} rather than retried indefinitely.
+
+Three background behaviours make the worker safe under real operating conditions. First, jobs are claimed with \texttt{FOR UPDATE SKIP LOCKED}, so running several worker processes never produces duplicate work (two workers simply take different rows). Second, jobs left in the \texttt{running} state longer than ten minutes --- a sign that a worker crashed mid-batch --- are released by a reclaim query that runs once a minute, after decrementing or exhausting their attempt counter. Third, every write that touches the vector table is an \texttt{INSERT \ldots ON CONFLICT DO UPDATE} so that a reclaimed job that is also completed by its original worker converges to a single correct row instead of a crash.
+
+\subsection{Triggers Keep the Rules in One Place}
+A recurring theme in the design is that integrity rules live in the database rather than in application code. In particular:
+\begin{itemize}
+    \item Inserting a \texttt{photo} queues one \texttt{embedding\_job} per active model.
+    \item Writing a \texttt{photo\_embedding} checks the vector length against the model's declared dimensionality and raises an exception on mismatch.
+    \item Changing a \texttt{cat}'s \texttt{status} writes a row to \texttt{cat\_status\_history}.
+    \item Updating any row of \texttt{cat} refreshes \texttt{updated\_at} to \texttt{now()}.
+\end{itemize}
+Because this logic is enforced at the row level by the engine, no application code path --- the API, the worker, a seed script, or a developer poking around in \texttt{psql} --- can bypass it. The schema is then a complete specification of what the system does on each write.
+
+\subsection{Partial HNSW Index for One Model}
+HNSW (Hierarchical Navigable Small World) indexes answer approximate nearest-neighbour queries over high-dimensional vectors by maintaining a layered proximity graph through which a greedy search descends \cite{malkov}. Because the \texttt{embedding} column is declared \texttt{vector} without a fixed size, each model gets its own partial HNSW index over the subset of rows for that model:
+
+\begin{verbatim}
+CREATE INDEX photo_emb_clip_b32_hnsw
+  ON photo_embedding
+  USING hnsw ((embedding::vector(512))
+              vector_cosine_ops)
+  WITH (m = 16, ef_construction = 64)
+  WHERE model_id = 1 AND is_gallery;
+\end{verbatim}
+
+Three things about this definition are worth noting. First, the cast \texttt{embedding::vector(512)} is required because HNSW will not accept a dimensionless column; queries must repeat the same cast or they will not use the index. Second, the \texttt{WHERE} clause restricts the index to the rows that are actually searchable (gallery photos embedded with the given model), which keeps it small and skips building entries for user-supplied query photographs that never enter the gallery. Third, the parameters \texttt{m = 16} and \texttt{ef\_construction = 64} are the pgvector defaults for its HNSW implementation and are a good starting point for a dataset of the size we work with.
+
+A second index on \texttt{cat\_centroid\_clip\_b32} backs the centroid search strategy. Because that materialised view has exactly one row per cat, searching it is cheaper than searching the main index but is stale in between refreshes.
+
+\subsection{Search Function}
+The search path is implemented as a single stable SQL function, \texttt{search\_cats\_clip\_b32}, that takes an array of query vectors, a result limit, optional geographic and date filters, and a per-query neighbour count. It is called from the application with the HNSW parameters \texttt{iterative\_scan = relaxed\_order} and \texttt{ef\_search = 100} set locally to the transaction, so that the post-filter still has enough candidates after the ANN scan.
+
+The function works in two stages. First, for each query vector it collects the nearest \texttt{per\_query\_nn} photos from the index. Second, it deduplicates these to one row per cat (keeping the best photo per cat), applies the relational filters, and returns the top~$k$ cats by similarity. Written as SQL (abbreviated), the core is:
+
+\begin{verbatim}
+WITH nn AS (
+  SELECT p.cat_id, e.photo_id,
+         1 - (e.embedding::vector(512)
+              <=> q.v) AS sim
+  FROM unnest(query_vecs) AS q(v)
+  CROSS JOIN LATERAL (
+    SELECT pe.photo_id, pe.embedding
+    FROM   photo_embedding pe
+    WHERE  pe.model_id = 1
+      AND  pe.is_gallery
+    ORDER BY pe.embedding::vector(512)
+             <=> q.v
+    LIMIT per_query_nn
+  ) e
+  JOIN photo p ON p.photo_id = e.photo_id
+),
+per_cat AS (
+  SELECT DISTINCT ON (cat_id)
+         cat_id, sim, photo_id
+  FROM nn
+  ORDER BY cat_id, sim DESC
+)
+SELECT pc.cat_id, pc.sim::real, pc.photo_id
+FROM   per_cat pc
+JOIN   cat c USING (cat_id)
+WHERE  c.status = 'in_shelter'
+  AND  (found_after IS NULL
+        OR c.found_date >= found_after)
+  AND  (radius_km IS NULL OR ...)
+ORDER BY pc.sim DESC
+LIMIT k;
+\end{verbatim}
+
+Three ranking strategies are available to the application through the \texttt{aggregation} query parameter:
+\begin{itemize}
+    \item \textbf{max} (default): for each candidate cat, the score is the best cosine similarity across the (query photo, cat photo) pairs. This is the most responsive strategy to a single strong match.
+    \item \textbf{mean}: for each cat among the top 100 by \emph{max}, rescore by averaging similarity across all (query, cat) photo pairs. This is less sensitive to a single fortunate match but still bounded in cost.
+    \item \textbf{centroid}: compute a normalised mean of the query vectors and search the \texttt{cat\_centroid} materialised view. Only one ANN query runs regardless of how many photographs the owner submitted, at the cost of using a stale centroid for recently added cats.
+\end{itemize}
+
+\subsection{The Embedding Job Queue in One SQL Statement}
+A reliable background job system is often one of the hardest parts of a production web application. In our design, the queue is a table and the claim operation is a single statement:
+
+\begin{verbatim}
+UPDATE embedding_job
+SET    status = 'running',
+       locked_at = now(),
+       attempts = attempts + 1
+WHERE  job_id IN (
+  SELECT job_id FROM embedding_job
+  WHERE  status = 'pending'
+    AND  model_id = :model_id
+  ORDER  BY created_at
+  LIMIT  16
+  FOR    UPDATE SKIP LOCKED
+)
+RETURNING job_id, photo_id, model_id;
+\end{verbatim}
+
+\texttt{FOR UPDATE SKIP LOCKED} is the key to this design. If a second worker runs the same statement at the same time, it simply skips the rows the first worker has already locked and takes different ones. This gives a correct, horizontally scalable queue without adding a message broker.
+
+\subsection{API and Front End}
+The API exposes six endpoints: \texttt{POST /api/search} (the main entry point), \texttt{GET /api/cats/\{id\}}, \texttt{GET /api/shelters/\{id\}}, \texttt{GET /api/shelters/\{id\}/cats}, \texttt{GET /api/enums}, and \texttt{GET /api/admin/embedding-progress}. A uniform error envelope (\texttt{\{"error": \{"code", "message"\}\}}) makes it easy for the front end to surface problems. Error handling is centralised with FastAPI exception handlers, so each endpoint can be written as a straightforward happy-path function.
+
+The TypeScript types that the front end consumes are generated from the OpenAPI schema by \texttt{openapi-typescript}, so a change in the Python Pydantic models flows automatically into the compiled front end. TanStack Query manages server state in the browser, eliminating the usual boilerplate for loading, error, and stale-data handling.
+
+\section{Results and Discussion}
+\label{sec:results}
+
+\subsection{Demonstration Dataset}
+The repository ships with a small demonstration dataset of fictional cats. Running \texttt{scripts/seed\_demo.py} inserts the cats, their photographs, and their shelters, and the trigger chain described in Section~\ref{sec:implementation} then enqueues and fulfils one embedding job per photograph. A matching set of query images, created by cropping and mirroring the gallery photographs, lives under \texttt{data/demo\_search\_photos/}. Uploading one of these to the ``Find a Cat'' screen consistently returns the correct cat as the top result, with cosine similarity near~1, and the next-most-similar cats following at a visible gap in score.
+
+\subsection{Correctness of Hybrid Search}
+A concrete lesson that the design highlights is the subtlety of combining an HNSW ANN scan with relational filters. In an early iteration of the search function the filter on \texttt{status = 'in\_shelter'} was applied \emph{after} the index returned its $k$ nearest neighbours. This produced the surprising behaviour that a cat which had just been adopted could still dominate the top of the result list, and a correct in-shelter match could disappear below the limit --- not because it was wrong, but because the ANN scan had already stopped. Switching on \texttt{hnsw.iterative\_scan = relaxed\_order} and raising \texttt{hnsw.ef\_search} to~100 resolved the issue: pgvector~0.8's iterative scan requests more neighbours from the index until the outer query is satisfied with its own limit \cite{pgvector}. The lesson is architectural, not implementation-specific: in a hybrid workload, the vector index must be told how much slack to leave for the relational filter, or the filter will silently cut off correct results.
+
+\subsection{Comparison of Ranking Strategies}
+Across the demonstration dataset we observed the following qualitative behaviour. \emph{Max} is robust when a cat is distinctive in any one photograph (a cat with a striking tortoiseshell pattern, for example, is pulled to the top even if the owner submits a mix of good and poor photographs). \emph{Mean} tends to raise cats that look consistently similar across many angles, and down-weights cats with a single near-perfect match and many unrelated photographs; the trade-off is that it rescans all photograph pairs in the candidate set, raising the per-query cost by about a factor of ten on our data. \emph{Centroid} is the fastest strategy per query (a single ANN lookup regardless of how many photographs the owner submits) but can miss cats added or re-photographed since the last daily materialised-view refresh.
+
+\subsection{Database as the Source of Truth}
+One of the most useful side effects of pushing integrity into the database is that \texttt{psql} becomes a complete debugging tool. Running \texttt{SELECT * FROM v\_embedding\_progress} shows the state of the queue; \texttt{SELECT * FROM cat\_status\_history WHERE cat\_id = '\ldots'} shows a cat's full status trail; and \texttt{\textbackslash df search\_cats\_clip\_b32} prints the signature of the search function. Because the application layer adds no integrity rules of its own, every one of those queries gives an authoritative answer --- a property that is easy to lose when logic drifts into the application tier.
+
+\subsection{Limitations}
+The system has several limitations that we would address in future work. The gallery is read-only from the public web and relies on an admin to run a seed script; a real deployment would need authenticated shelter accounts and a photograph upload flow. The CLIP ViT-B/32 model is good at coarse visual similarity (overall pattern, colour, body posture) but not at fine-grained identification; a model fine-tuned on cat portraits, or an ensemble combining CLIP with a specialised cat re-identification model, would likely raise top-1 accuracy. Finally, the daily refresh of \texttt{cat\_centroid\_clip\_b32} is a crude choice; an incremental refresh triggered when a cat's set of photographs changes would keep the centroid strategy accurate without the cost of a full rebuild.
+
+\section{Conclusion}
+\label{sec:conclusion}
+We have presented a hybrid relational and vector database management system that performs image-similarity search over a sanctuary's intake photographs to help reunite lost cats with their owners. By embedding photographs with OpenCLIP, storing the resulting vectors in pgvector alongside the relational records that describe them, and pushing every integrity rule, queueing step, and ranking query into the database, the design reduces the application tier to a thin service that converts HTTP into SQL.
+
+Beyond the specific application, the project illustrates two broader points about hybrid vector databases. First, moving from a pure vector store to a hybrid system does not require giving up ANN performance: pgvector's HNSW implementation, combined with partial indexes per model, iterative scan, and a tuned \texttt{ef\_search}, handles the workload while letting the same query apply relational filters. Second, triggers and SQL functions are a practical way to keep business rules in one place, because they apply uniformly to every write path and leave the application free to focus on presentation. We believe this pattern --- vectors beside rows, rules in the database, and the application as a thin layer on top --- is a comfortable default for many real-world similarity-search applications, and not only for lost pets.
+
+\section*{Acknowledgment}
+The authors thank Dr.~Khem Poudel for guidance throughout the semester, the pgvector and OpenCLIP maintainers for the open-source tools that made the project possible, and Middle Tennessee State University's Department of Computer Science for providing the course under which this work was carried out.
+
+\begin{thebibliography}{00}
+
+\bibitem{pgvector} A. Kane, ``pgvector: Open-source vector similarity search for Postgres,'' GitHub repository. Accessed: Nov.~30, 2026. [Online]. Available: \url{https://github.com/pgvector/pgvector}
+
+\bibitem{vectoroverview} X.~Xie, H.~Liu, W.~Hou, and H.~Huang, ``A brief survey of vector databases,'' in \emph{Proc. 9th Int. Conf. Big Data Inf. Anal. (BigDIA)}, Haikou, China, Dec.~2023, pp.~364--371, doi: 10.1109/BigDIA60676.2023.10429609.
+
+\bibitem{clip} A.~Radford \emph{et al.}, ``Learning transferable visual models from natural language supervision,'' in \emph{Proc. 38th Int. Conf. Mach. Learn. (ICML)}, Jul.~2021, pp.~8748--8763.
+
+\bibitem{openclip} G.~Ilharco \emph{et al.}, ``OpenCLIP,'' Zenodo, Jul.~2021, doi: 10.5281/zenodo.5143773. [Online]. Available: \url{https://github.com/mlfoundations/open_clip}
+
+\bibitem{malkov} Y.~A.~Malkov and D.~A.~Yashunin, ``Efficient and robust approximate nearest neighbor search using hierarchical navigable small world graphs,'' \emph{IEEE Trans. Pattern Anal. Mach. Intell.}, vol.~42, no.~4, pp.~824--836, Apr.~2020, doi: 10.1109/TPAMI.2018.2889473.
+
+\bibitem{postgres} The PostgreSQL Global Development Group, ``PostgreSQL 16 Documentation,'' 2023. Accessed: Nov.~30, 2026. [Online]. Available: \url{https://www.postgresql.org/docs/16/}
+
+\bibitem{fastapi} S.~Ram\'irez, ``FastAPI,'' GitHub repository, 2018--2026. Accessed: Nov.~30, 2026. [Online]. Available: \url{https://github.com/tiangolo/fastapi}
+
+\bibitem{react} Meta Open Source, ``React: A JavaScript library for building user interfaces,'' Accessed: Nov.~30, 2026. [Online]. Available: \url{https://react.dev/}
+
+\end{thebibliography}
+
+\end{document}
